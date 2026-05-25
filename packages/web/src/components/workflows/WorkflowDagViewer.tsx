@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -8,28 +8,58 @@ import {
   MiniMap,
 } from '@xyflow/react';
 import type { Edge, NodeTypes } from '@xyflow/react';
-import type { DagNodeState, WorkflowStepStatus } from '@/lib/types';
+import type { BuilderNode } from '@archon/workflow-studio-core';
+import type { DagNodeState, WorkflowRunStatus, WorkflowStepStatus } from '@/lib/types';
 import type { DagNode } from '@/lib/api';
-import { dagNodesToReactFlow, resolveNodeDisplay } from '@/lib/dag-layout';
+import { dagNodesToReactFlow } from '@/lib/dag-layout';
 import { formatDurationMs } from '@/lib/format';
 import {
-  executionDagNode,
-  type ExecutionFlowNode,
-  type ExecutionNodeData,
-} from './ExecutionDagNode';
+  adaptedExecutionNode,
+  type AdaptedFlowNode,
+  type AdaptedNodeData,
+} from './AdaptedExecutionNode';
 
 import '@xyflow/react/dist/style.css';
 
 // Defined at module scope — prevents ReactFlow from remounting nodes on every render
-const nodeTypes: NodeTypes = { executionNode: executionDagNode };
+const nodeTypes: NodeTypes = { adaptedExecutionNode };
 
-const STATUS_MINIMAP_COLORS: Partial<Record<WorkflowStepStatus, string>> = {
-  completed: 'var(--success)',
-  running: 'var(--accent-bright)',
-  failed: 'var(--error)',
-  skipped: 'var(--text-tertiary)',
+// MiniMap applies nodeColor as an SVG `fill` attribute, where `var()` is not
+// resolved (custom properties only work in CSS property values). We read the
+// computed values off :root so the minimap gets concrete oklch() strings.
+const MINIMAP_STATUS_VARS: Partial<Record<WorkflowStepStatus, string>> = {
+  completed: '--success',
+  running: '--accent-bright',
+  failed: '--error',
+  skipped: '--text-tertiary',
 };
-const DEFAULT_MINIMAP_COLOR = 'var(--surface-elevated)';
+// Pre-run / no-status nodes need a fallback that is visible against the
+// hardcoded black minimap background. Picking a mid-zinc so unstarted nodes
+// still register as shapes; status colors take over once execution begins.
+const MINIMAP_FALLBACK_COLOR = '#a1a1aa';
+const MINIMAP_MASK_COLOR = 'rgba(0, 0, 0, 0.6)';
+
+interface ResolvedMinimapColors {
+  byStatus: Partial<Record<WorkflowStepStatus, string>>;
+  fallback: string;
+}
+
+function readMinimapColors(): ResolvedMinimapColors {
+  if (typeof window === 'undefined') {
+    return { byStatus: {}, fallback: MINIMAP_FALLBACK_COLOR };
+  }
+  const styles = getComputedStyle(document.documentElement);
+  const resolve = (name: string): string =>
+    styles.getPropertyValue(name).trim() || MINIMAP_FALLBACK_COLOR;
+  const byStatus: Partial<Record<WorkflowStepStatus, string>> = {};
+  for (const [status, varName] of Object.entries(MINIMAP_STATUS_VARS) as [
+    WorkflowStepStatus,
+    string,
+  ][]) {
+    byStatus[status] = resolve(varName);
+  }
+  return { byStatus, fallback: MINIMAP_FALLBACK_COLOR };
+}
 
 const EDGE_STROKE_BY_STATUS: Partial<Record<WorkflowStepStatus, string>> = {
   completed: 'var(--success)',
@@ -40,21 +70,38 @@ const DEFAULT_EDGE_STROKE = 'var(--border)';
 
 interface WorkflowDagViewerProps {
   dagNodes: readonly DagNode[];
+  builderNodes: readonly BuilderNode[];
   liveStatus: readonly DagNodeState[];
   isRunning: boolean;
   currentlyExecuting?: { nodeName: string; startedAt: number };
   selectedNodeId?: string | null;
   onNodeClick?: (nodeId: string) => void;
+  runStatus?: WorkflowRunStatus;
+  approval?: { nodeId: string; message: string };
+  onApprove?: (comment?: string) => void;
+  onReject?: (reason: string) => void;
+  isApproving?: boolean;
+  isRejecting?: boolean;
 }
 
 export function WorkflowDagViewer({
   dagNodes,
+  builderNodes,
   liveStatus,
   isRunning,
   currentlyExecuting,
   selectedNodeId,
   onNodeClick,
+  runStatus,
+  approval,
+  onApprove,
+  onReject,
+  isApproving,
+  isRejecting,
 }: WorkflowDagViewerProps): React.ReactElement {
+  // Read once on mount — theme is static.
+  const [minimapColors] = useState<ResolvedMinimapColors>(() => readMinimapColors());
+
   // Compute topology layout ONCE from the workflow definition.
   // Only re-layout when the definition changes (node/edge count), not on status updates.
   const { baseNodes, edges: layoutedEdges } = useMemo(() => {
@@ -71,30 +118,58 @@ export function WorkflowDagViewer({
     return map;
   }, [liveStatus]);
 
+  // Index BuilderNodes by id so we can zip topology nodes with their variant payload.
+  const builderNodeMap = useMemo(() => {
+    return new Map(builderNodes.map(n => [n.id, n]));
+  }, [builderNodes]);
+
   // Overlay live status onto the topology nodes.
   // Creates new node objects only for nodes whose status changed (React.memo handles the rest).
-  const nodes: ExecutionFlowNode[] = useMemo(() => {
-    return baseNodes.map(node => {
+  const nodes: AdaptedFlowNode[] = useMemo(() => {
+    const out: AdaptedFlowNode[] = [];
+    for (const node of baseNodes) {
+      const builderNode = builderNodeMap.get(node.id);
+      if (!builderNode) {
+        // Defensive: every layout node should have a matching BuilderNode because both
+        // derive from the same workflow definition. Skip rather than crash.
+        console.warn('[WorkflowDagViewer] No BuilderNode for layout node', { id: node.id });
+        continue;
+      }
       const live = statusMap.get(node.id);
-      // baseNodes is derived from dagNodes, so this find should always succeed
-      const dagNode = dagNodes.find(dn => dn.id === node.id);
-      const display = dagNode ? resolveNodeDisplay(dagNode) : node.data;
-      return {
+      const data: AdaptedNodeData = {
+        builderNode,
+        status: live?.status,
+        duration: live?.duration,
+        error: live?.error,
+        selected: node.id === selectedNodeId,
+        currentIteration: live?.currentIteration,
+        maxIterations: live?.maxIterations,
+        runStatus,
+        approval,
+        onApprove,
+        onReject,
+        isApproving,
+        isRejecting,
+      };
+      out.push({
         ...node,
-        type: 'executionNode',
-        data: {
-          ...node.data,
-          ...display,
-          status: live?.status,
-          duration: live?.duration,
-          error: live?.error,
-          selected: node.id === selectedNodeId,
-          currentIteration: live?.currentIteration,
-          maxIterations: live?.maxIterations,
-        },
-      } as ExecutionFlowNode;
-    });
-  }, [baseNodes, statusMap, dagNodes, selectedNodeId]);
+        type: 'adaptedExecutionNode',
+        data,
+      });
+    }
+    return out;
+  }, [
+    baseNodes,
+    builderNodeMap,
+    statusMap,
+    selectedNodeId,
+    runStatus,
+    approval,
+    onApprove,
+    onReject,
+    isApproving,
+    isRejecting,
+  ]);
 
   // Color edges based on target node status
   const edges: Edge[] = useMemo(() => {
@@ -146,12 +221,17 @@ export function WorkflowDagViewer({
           <Background variant={BackgroundVariant.Dots} gap={16} size={1} color="var(--border)" />
           <Controls showInteractive={false} className="!bg-surface !border-border" />
           <MiniMap
+            position="bottom-right"
+            pannable
+            zoomable
             nodeColor={(node): string => {
-              const data = node.data as ExecutionNodeData;
-              return (data.status && STATUS_MINIMAP_COLORS[data.status]) ?? DEFAULT_MINIMAP_COLOR;
+              const data = node.data as AdaptedNodeData;
+              return (data.status && minimapColors.byStatus[data.status]) ?? minimapColors.fallback;
             }}
-            className="!bg-surface !border-border"
-            maskColor="rgba(0, 0, 0, 0.6)"
+            nodeStrokeColor="#e4e4e7"
+            nodeStrokeWidth={1}
+            maskColor={MINIMAP_MASK_COLOR}
+            style={{ background: '#000000', border: '1px solid #3f3f46' }}
           />
         </ReactFlow>
       </ReactFlowProvider>

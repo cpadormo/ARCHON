@@ -1,7 +1,14 @@
-import type { Edge } from '@xyflow/react';
+import type { Edge, Node } from '@xyflow/react';
 import dagre from '@dagrejs/dagre';
 import type { DagNode } from '@/lib/api';
-import type { DagFlowNode } from '@/components/workflows/DagNodeComponent';
+
+/**
+ * Layout-only node shape consumed by `layoutWithDagre`. The downstream consumer
+ * (`WorkflowDagViewer`) overwrites `data` and `type` with `AdaptedNodeData` /
+ * `'adaptedExecutionNode'` before handing nodes to ReactFlow, so this shape
+ * only needs id + position fidelity through the dagre pass.
+ */
+type DagFlowNode = Node;
 
 export const NODE_WIDTH = 180;
 export const NODE_HEIGHT = 80;
@@ -43,31 +50,6 @@ export function layoutWithDagre(
   }
 }
 
-export function resolveNodeDisplay(dn: DagNode): {
-  label: string;
-  nodeType: 'command' | 'prompt' | 'bash';
-  promptText?: string;
-  bashScript?: string;
-  bashTimeout?: number;
-} {
-  if ('bash' in dn && dn.bash) {
-    return {
-      label: 'Shell',
-      nodeType: 'bash',
-      bashScript: dn.bash,
-      bashTimeout: dn.timeout,
-    };
-  }
-  if ('command' in dn && dn.command) {
-    return { label: dn.command, nodeType: 'command' };
-  }
-  return {
-    label: 'Prompt',
-    nodeType: 'prompt',
-    promptText: dn.prompt,
-  };
-}
-
 export function dagNodesToReactFlow(dagNodes: readonly DagNode[]): {
   nodes: DagFlowNode[];
   edges: Edge[];
@@ -76,10 +58,15 @@ export function dagNodesToReactFlow(dagNodes: readonly DagNode[]): {
     id: dn.id,
     type: 'dagNode',
     position: { x: 0, y: i * 100 },
-    data: {
-      ...dn,
-      ...resolveNodeDisplay(dn),
-    },
+    // initialWidth/initialHeight are read by xyflow's MiniMap (and other
+    // dimension-aware widgets) BEFORE the DOM is measured. Without them,
+    // `nodeHasDimensions(node)` is false on first render and MiniMap returns
+    // null for every node — leaving the panel blank. The values mirror the
+    // constants dagre uses for layout, so the minimap rects match the actual
+    // node footprint once measurement completes.
+    initialWidth: NODE_WIDTH,
+    initialHeight: NODE_HEIGHT,
+    data: {},
   }));
 
   const edges: Edge[] = [];
