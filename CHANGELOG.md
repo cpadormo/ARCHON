@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`workflow approve/resume/reject` no longer fail with "Workflow not found" when the run's working path is a worktree or workspace clone.** Resume, approve, and reject now use `codebase.default_cwd` for workflow YAML discovery, falling back to `working_path` when no codebase record is found. Fixes #1663 (#1743).
+- **`bash` nodes and loop `until_bash` now resolve the bash binary correctly on Windows.** A bare `spawn('bash', ...)` resolved to `C:\Windows\System32\bash.exe` (the WSL launcher) via CreateProcess's System32-first lookup, whose bash has broken `${VAR}` expansion in `-c` mode. New `resolveBashPath()` defaults to Git Bash on Windows and supports `ARCHON_BASH_PATH` override for non-standard installs. Loop `until_bash` now throws on bash-binary failures (ENOENT/EACCES/ENOTDIR) instead of silently re-iterating forever. Fixes #1326.
 
 ## [0.3.12] - 2026-05-14
 
