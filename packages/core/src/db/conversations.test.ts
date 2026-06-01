@@ -2,6 +2,7 @@ import { mock, describe, test, expect, beforeEach, afterEach } from 'bun:test';
 import { createQueryResult, mockPostgresDialect } from '../test/mocks/database';
 
 const mockQuery = mock(() => Promise.resolve(createQueryResult([])));
+const mockLoadConfig = mock(() => Promise.resolve({ assistant: 'claude' }));
 
 // Mock the connection module before importing the module under test
 mock.module('./connection', () => ({
@@ -9,6 +10,10 @@ mock.module('./connection', () => ({
     query: mockQuery,
   },
   getDialect: () => mockPostgresDialect,
+}));
+
+mock.module('../config/config-loader', () => ({
+  loadConfig: mockLoadConfig,
 }));
 
 import {
@@ -22,6 +27,8 @@ import { ConversationNotFoundError } from '../types';
 describe('conversations', () => {
   beforeEach(() => {
     mockQuery.mockClear();
+    mockLoadConfig.mockClear();
+    mockLoadConfig.mockResolvedValue({ assistant: 'claude' });
   });
 
   describe('getOrCreateConversation', () => {
@@ -90,7 +97,42 @@ describe('conversations', () => {
       );
     });
 
-    test('uses codebase assistant type when codebaseId provided', async () => {
+    test('uses merged project config assistant when codebaseId provided', async () => {
+      mockLoadConfig.mockResolvedValueOnce({ assistant: 'cursor' });
+
+      const newConversation: Conversation = {
+        ...existingConversation,
+        id: 'conv-new',
+        ai_assistant_type: 'cursor',
+        codebase_id: 'codebase-123',
+      };
+
+      mockQuery.mockResolvedValueOnce(createQueryResult([]));
+      mockQuery.mockResolvedValueOnce(
+        createQueryResult([{ ai_assistant_type: 'claude', default_cwd: '/path/to/repo' }])
+      );
+      mockQuery.mockResolvedValueOnce(createQueryResult([newConversation]));
+
+      const result = await getOrCreateConversation('telegram', 'chat-789', 'codebase-123');
+
+      expect(result).toEqual(newConversation);
+      expect(mockLoadConfig).toHaveBeenCalledWith('/path/to/repo');
+      expect(mockQuery).toHaveBeenCalledTimes(3);
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        2,
+        'SELECT ai_assistant_type, default_cwd FROM remote_agent_codebases WHERE id = $1',
+        ['codebase-123']
+      );
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        3,
+        'INSERT INTO remote_agent_conversations (platform_type, platform_conversation_id, ai_assistant_type, codebase_id, cwd, user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+        ['telegram', 'chat-789', 'cursor', 'codebase-123', null, null]
+      );
+    });
+
+    test('falls back to codebase assistant when project config load fails', async () => {
+      mockLoadConfig.mockRejectedValueOnce(new Error('config unavailable'));
+
       const newConversation: Conversation = {
         ...existingConversation,
         id: 'conv-new',
@@ -98,22 +140,15 @@ describe('conversations', () => {
         codebase_id: 'codebase-123',
       };
 
-      // First query returns empty (no existing)
       mockQuery.mockResolvedValueOnce(createQueryResult([]));
-      // Second query fetches codebase
-      mockQuery.mockResolvedValueOnce(createQueryResult([{ ai_assistant_type: 'codex' }]));
-      // Third query creates new
+      mockQuery.mockResolvedValueOnce(
+        createQueryResult([{ ai_assistant_type: 'codex', default_cwd: '/path/to/repo' }])
+      );
       mockQuery.mockResolvedValueOnce(createQueryResult([newConversation]));
 
       const result = await getOrCreateConversation('telegram', 'chat-789', 'codebase-123');
 
       expect(result).toEqual(newConversation);
-      expect(mockQuery).toHaveBeenCalledTimes(3);
-      expect(mockQuery).toHaveBeenNthCalledWith(
-        2,
-        'SELECT ai_assistant_type FROM remote_agent_codebases WHERE id = $1',
-        ['codebase-123']
-      );
       expect(mockQuery).toHaveBeenNthCalledWith(
         3,
         'INSERT INTO remote_agent_conversations (platform_type, platform_conversation_id, ai_assistant_type, codebase_id, cwd, user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
@@ -137,10 +172,34 @@ describe('conversations', () => {
       const result = await getOrCreateConversation('telegram', 'chat-789');
 
       expect(result).toEqual(newConversation);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
       expect(mockQuery).toHaveBeenNthCalledWith(
         2,
         'INSERT INTO remote_agent_conversations (platform_type, platform_conversation_id, ai_assistant_type, codebase_id, cwd, user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
         ['telegram', 'chat-789', 'codex', null, null, null]
+      );
+    });
+
+    test('uses config.assistant when env var unset', async () => {
+      mockLoadConfig.mockResolvedValueOnce({ assistant: 'cursor' });
+
+      const newConversation: Conversation = {
+        ...existingConversation,
+        id: 'conv-new',
+        ai_assistant_type: 'cursor',
+      };
+
+      mockQuery.mockResolvedValueOnce(createQueryResult([]));
+      mockQuery.mockResolvedValueOnce(createQueryResult([newConversation]));
+
+      const result = await getOrCreateConversation('web', 'web-new-chat');
+
+      expect(result).toEqual(newConversation);
+      expect(mockLoadConfig).toHaveBeenCalledTimes(1);
+      expect(mockQuery).toHaveBeenNthCalledWith(
+        2,
+        'INSERT INTO remote_agent_conversations (platform_type, platform_conversation_id, ai_assistant_type, codebase_id, cwd, user_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+        ['web', 'web-new-chat', 'cursor', null, null, null]
       );
     });
 
