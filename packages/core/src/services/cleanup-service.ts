@@ -23,6 +23,7 @@ import {
 import type { RepoPath, BranchName } from '@archon/git';
 import { createLogger } from '@archon/paths';
 import type { IsolationEnvironmentRow } from '@archon/isolation';
+import { loadRepoConfig } from '../config/config-loader';
 import { ConversationNotFoundError } from '../types';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
@@ -243,10 +244,10 @@ export async function removeEnvironment(
  */
 export async function cleanupToMakeRoom(
   codebaseId: string,
-  mainRepoPath: string
+  mainRepoPath: string,
+  options: { remote?: string } = {}
 ): Promise<CleanupOperationResult> {
-  // Reuse the merged cleanup logic
-  return cleanupMergedWorktrees(codebaseId, mainRepoPath);
+  return cleanupMergedWorktrees(codebaseId, mainRepoPath, options);
 }
 
 /**
@@ -308,7 +309,17 @@ export async function runScheduledCleanup(): Promise<CleanupReport> {
 
         // Check if branch is merged
         const mainRepoPath = toRepoPath(env.codebase_default_cwd);
-        const mainBranch = await getDefaultBranch(mainRepoPath);
+        let envRemote: string | undefined;
+        try {
+          envRemote =
+            (await loadRepoConfig(env.codebase_default_cwd)).worktree?.remote?.trim() || undefined;
+        } catch (configErr) {
+          getLog().warn(
+            { err: configErr as Error, cwd: env.codebase_default_cwd },
+            'cleanup.repo_config_load_failed'
+          );
+        }
+        const mainBranch = await getDefaultBranch(mainRepoPath, envRemote);
         const merged = await isBranchMerged(
           mainRepoPath,
           toBranchName(env.branch_name),
@@ -447,7 +458,8 @@ export interface CleanupOperationResult {
  */
 export async function getWorktreeStatusBreakdown(
   codebaseId: string,
-  mainRepoPath: string
+  mainRepoPath: string,
+  remote?: string
 ): Promise<WorktreeStatusBreakdown> {
   const environments = await isolationEnvDb.listByCodebaseWithAge(codebaseId);
 
@@ -462,7 +474,7 @@ export async function getWorktreeStatusBreakdown(
     activeEnvs: [],
   };
 
-  const mainBranch = await getDefaultBranch(repoPath);
+  const mainBranch = await getDefaultBranch(repoPath, remote);
 
   for (const env of environments) {
     // Skip Telegram (never shown as stale)
@@ -560,7 +572,8 @@ async function isSafeToRemove(
   branchName: BranchName,
   mainBranch: BranchName,
   prStateCache: Map<string, PrState>,
-  includeClosed: boolean
+  includeClosed: boolean,
+  remote?: string
 ): Promise<{ safe: boolean; openPr: boolean }> {
   // (a) Fast path — fast-forward / merge-commit ancestry
   if (await isBranchMerged(repoPath, branchName, mainBranch)) {
@@ -571,7 +584,7 @@ async function isSafeToRemove(
     return { safe: true, openPr: false };
   }
   // (c) GitHub PR state
-  const prState = await getPrState(branchName, repoPath, prStateCache);
+  const prState = await getPrState(branchName, repoPath, prStateCache, remote);
   if (prState === 'MERGED') return { safe: true, openPr: false };
   if (prState === 'CLOSED') return { safe: includeClosed, openPr: false };
   if (prState === 'OPEN') return { safe: false, openPr: true };
@@ -585,17 +598,16 @@ async function isSafeToRemove(
 export async function cleanupMergedWorktrees(
   codebaseId: string,
   mainRepoPath: string,
-  options: { includeClosed?: boolean } = {}
+  options: { includeClosed?: boolean; remote?: string } = {}
 ): Promise<CleanupOperationResult> {
   const result: CleanupOperationResult = { removed: [], skipped: [] };
   const environments = await isolationEnvDb.listByCodebase(codebaseId);
   const repoPath = toRepoPath(mainRepoPath);
-  const mainBranch = await getDefaultBranch(repoPath);
+  const mainBranch = await getDefaultBranch(repoPath, options.remote);
   const includeClosed = options.includeClosed ?? false;
   const prStateCache = new Map<string, PrState>();
 
   for (const env of environments) {
-    // Check if safe to remove via union of signals (skip env on unexpected errors)
     let safe = false;
     let openPr = false;
     try {
@@ -605,12 +617,17 @@ export async function cleanupMergedWorktrees(
         branchName,
         mainBranch,
         prStateCache,
-        includeClosed
+        includeClosed,
+        options.remote
       );
       safe = decision.safe;
       openPr = decision.openPr;
     } catch (error) {
       const err = error as Error;
+      getLog().warn(
+        { err, branchName: env.branch_name, repoPath: mainRepoPath },
+        'cleanup.is_safe_to_remove_failed'
+      );
       result.skipped.push({
         branchName: env.branch_name,
         reason: `merge check failed: ${err.message}`,
