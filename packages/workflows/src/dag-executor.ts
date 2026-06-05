@@ -89,6 +89,13 @@ function getLog(): ReturnType<typeof createLogger> {
 
 const MCP_FAILURE_PREFIX = 'MCP server connection failed: ';
 
+/**
+ * Minimum accumulated characters before flushing the streaming buffer.
+ * Providers like Pi may emit very small text_delta chunks (single characters
+ * with newlines). Aggregating them before sending prevents fragmented output.
+ */
+const MIN_STREAM_FLUSH_SIZE = 100;
+
 /** A failed MCP server entry parsed from the SDK message. `segment` is the
  *  original substring (e.g. `"telegram (disconnected)"`) so callers can
  *  reconstruct a filtered message without losing the status detail. */
@@ -705,6 +712,12 @@ async function executeNodeInternal(
   let nodeNumTurns: number | undefined;
   let nodeModelUsage: Record<string, unknown> | undefined;
   const batchMessages: string[] = [];
+  // Batch-mode accumulator: buffers tiny chunks (e.g. Pi char-by-char text_delta)
+  // before pushing into batchMessages, preventing fragmented `X\n\nY\n\nZ` output.
+  let batchBuffer = '';
+  // Stream-mode buffer: aggregates small assistant chunks (e.g. Pi text_delta)
+  // before flushing, preventing fragmented character-by-character output.
+  let streamBuffer = '';
 
   // Create per-node abort controller for idle timeout cleanup
   const nodeAbortController = new AbortController();
@@ -778,10 +791,17 @@ async function executeNodeInternal(
 
       if (msg.type === 'assistant' && msg.content) {
         nodeOutputText += msg.content; // ALWAYS capture for $node_id.output
-        if (streamingMode === 'stream' || msg.flush) {
+        if (msg.flush) {
           // `flush` chunks (e.g. Pi notify() emitting a plannotator review URL)
           // must reach the user before the node blocks. Drain any queued batch
-          // content first so order is preserved.
+          // or stream buffer content first so order is preserved.
+          if (streamingMode === 'stream' && streamBuffer.length > 0) {
+            await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+            streamBuffer = '';
+          } else if (streamingMode === 'batch' && batchBuffer.length > 0) {
+            batchMessages.push(batchBuffer);
+            batchBuffer = '';
+          }
           if (streamingMode === 'batch' && batchMessages.length > 0) {
             await safeSendMessage(
               platform,
@@ -792,11 +812,38 @@ async function executeNodeInternal(
             batchMessages.length = 0;
           }
           await safeSendMessage(platform, conversationId, msg.content, nodeContext);
+        } else if (streamingMode === 'stream') {
+          // Buffered streaming: accumulate chunks until MIN_STREAM_FLUSH_SIZE
+          // to avoid fragmented output from providers that emit small deltas
+          // (e.g. Pi SDK text_delta events). Flush on non-assistant chunks
+          // and at end-of-stream.
+          streamBuffer += msg.content;
+          if (streamBuffer.length >= MIN_STREAM_FLUSH_SIZE) {
+            await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+            streamBuffer = '';
+          }
         } else {
-          batchMessages.push(msg.content);
+          // Buffered batch: accumulate chunks until MIN_STREAM_FLUSH_SIZE
+          // before pushing to batchMessages, preventing fragmented output
+          // from providers that emit small deltas (e.g. Pi char-by-char).
+          batchBuffer += msg.content;
+          if (batchBuffer.length >= MIN_STREAM_FLUSH_SIZE) {
+            batchMessages.push(batchBuffer);
+            batchBuffer = '';
+          }
         }
         await logAssistant(logDir, workflowRun.id, msg.content);
       } else if (msg.type === 'tool' && msg.toolName) {
+        // Flush any pending stream buffer so the user sees the AI's text
+        // before it starts using a tool.
+        if (streamingMode === 'stream' && streamBuffer.length > 0) {
+          await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+          streamBuffer = '';
+        }
+        if (streamingMode === 'batch' && batchBuffer.length > 0) {
+          batchMessages.push(batchBuffer);
+          batchBuffer = '';
+        }
         const now = Date.now();
 
         // Emit tool_completed for the previous tool (fire-and-forget)
@@ -871,6 +918,17 @@ async function executeNodeInternal(
           await platform.sendStructuredEvent(conversationId, msg);
         }
       } else if (msg.type === 'result') {
+        // Flush any remaining stream buffer before processing the result.
+        // The result chunk signals end-of-stream; all accumulated text must
+        // be delivered to the user before the node result is processed.
+        if (streamingMode === 'stream' && streamBuffer.length > 0) {
+          await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+          streamBuffer = '';
+        }
+        if (streamingMode === 'batch' && batchBuffer.length > 0) {
+          batchMessages.push(batchBuffer);
+          batchBuffer = '';
+        }
         // Emit tool_completed for the last tool in the node
         if (lastToolStartedAt) {
           const prevTool = lastToolStartedAt;
@@ -943,6 +1001,12 @@ async function executeNodeInternal(
         }
         break; // Result is the "I'm done" signal — don't wait for subprocess to exit
       } else if (msg.type === 'system' && msg.content) {
+        // Flush any pending stream buffer so system warnings don't get
+        // interleaved with buffered assistant text.
+        if (streamingMode === 'stream' && streamBuffer.length > 0) {
+          await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+          streamBuffer = '';
+        }
         // Providers yield system chunks for user-actionable issues (missing env
         // vars, Haiku+MCP, structured output failures, etc.). MCP-failure
         // chunks need filtering: user-level plugin MCPs inherited from
@@ -1004,6 +1068,14 @@ async function executeNodeInternal(
         }
       }
       // rate_limit chunks: already log.warn'd in claude.ts; not surfaced to SSE per design
+    }
+
+    // Flush any remaining stream buffer after the for-await loop completes.
+    // This ensures the last chunk of accumulated text reaches the user even if
+    // it never reached MIN_STREAM_FLUSH_SIZE (end of node output is short).
+    if (streamingMode === 'stream' && streamBuffer.length > 0) {
+      await safeSendMessage(platform, conversationId, streamBuffer, nodeContext);
+      streamBuffer = '';
     }
 
     // When output_format is set and the provider returned structured_output,
@@ -1089,6 +1161,12 @@ async function executeNodeInternal(
       lastNodeActivityUpdate.delete(`${workflowRun.id}:${node.id}`);
 
       return { state: 'failed', output: nodeOutputText, error: 'Cancelled by user' };
+    }
+
+    // Drain any remaining batch buffer into batchMessages before final flush.
+    if (streamingMode === 'batch' && batchBuffer.length > 0) {
+      batchMessages.push(batchBuffer);
+      batchBuffer = '';
     }
 
     if (streamingMode === 'batch' && batchMessages.length > 0) {
@@ -1223,6 +1301,29 @@ async function executeNodeInternal(
       ...(structuredOutput !== undefined ? { structuredOutput } : {}),
     };
   } catch (error) {
+    // Flush any buffered stream content so partial output reaches the user
+    // even when the node fails mid-stream.
+    if (streamingMode === 'stream' && streamBuffer.length > 0) {
+      await safeSendMessage(platform, conversationId, streamBuffer, nodeContext).catch(() => {
+        // Best-effort: don't let flush failure mask the original error
+      });
+      streamBuffer = '';
+    }
+    if (streamingMode === 'batch' && batchBuffer.length > 0) {
+      batchMessages.push(batchBuffer);
+      batchBuffer = '';
+    }
+    if (streamingMode === 'batch' && batchMessages.length > 0) {
+      await safeSendMessage(
+        platform,
+        conversationId,
+        batchMessages.join('\n\n'),
+        nodeContext
+      ).catch(() => {
+        // Best-effort: don't let flush failure mask the original error
+      });
+      batchMessages.length = 0;
+    }
     const err = error as Error;
 
     // Clean up throttle entries on failure
@@ -1873,6 +1974,7 @@ async function executeLoopNode(
     // Stream AI response for this iteration
     let fullOutput = ''; // raw, for signal detection
     let cleanOutput = ''; // stripped, for platform display
+    let loopStreamBuffer = ''; // buffers small assistant chunks in stream mode
     let iterationIdleTimedOut = false;
     const iterationAbortController = new AbortController();
 
@@ -1921,10 +2023,19 @@ async function executeLoopNode(
           const cleaned = stripCompletionTags(msg.content, loop.until);
           cleanOutput += cleaned;
           if (platform.getStreamingMode() === 'stream' && cleaned) {
-            await safeSendMessage(platform, conversationId, cleaned, msgContext);
+            loopStreamBuffer += cleaned;
+            if (loopStreamBuffer.length >= MIN_STREAM_FLUSH_SIZE) {
+              await safeSendMessage(platform, conversationId, loopStreamBuffer, msgContext);
+              loopStreamBuffer = '';
+            }
           }
           await logAssistant(logDir, workflowRun.id, msg.content);
         } else if (msg.type === 'result') {
+          // Flush any pending stream buffer before the result.
+          if (platform.getStreamingMode() === 'stream' && loopStreamBuffer.length > 0) {
+            await safeSendMessage(platform, conversationId, loopStreamBuffer, msgContext);
+            loopStreamBuffer = '';
+          }
           // Emit tool_completed for the last tool in the iteration
           if (lastToolStartedAt) {
             const prevTool = lastToolStartedAt;
@@ -1990,6 +2101,11 @@ async function executeLoopNode(
           }
           break; // Result is the "I'm done" signal — don't wait for subprocess to exit
         } else if (msg.type === 'tool' && msg.toolName) {
+          // Flush pending stream buffer so the user sees AI text before the tool call.
+          if (platform.getStreamingMode() === 'stream' && loopStreamBuffer.length > 0) {
+            await safeSendMessage(platform, conversationId, loopStreamBuffer, msgContext);
+            loopStreamBuffer = '';
+          }
           const now = Date.now();
 
           // Emit tool_completed for the previous tool
@@ -2060,7 +2176,21 @@ async function executeLoopNode(
         }
         // rate_limit chunks: already log.warn'd in claude.ts; not surfaced to SSE per design
       }
+
+      // Flush any remaining stream buffer after the iteration's for-await loop.
+      if (platform.getStreamingMode() === 'stream' && loopStreamBuffer.length > 0) {
+        await safeSendMessage(platform, conversationId, loopStreamBuffer, msgContext);
+        loopStreamBuffer = '';
+      }
     } catch (error) {
+      // Flush any buffered stream content so partial output reaches the user
+      // even when the iteration fails mid-stream.
+      if (platform.getStreamingMode() === 'stream' && loopStreamBuffer.length > 0) {
+        await safeSendMessage(platform, conversationId, loopStreamBuffer, msgContext).catch(() => {
+          // Best-effort: don't let flush failure mask the original error
+        });
+        loopStreamBuffer = '';
+      }
       const err = error as Error;
       const duration = Date.now() - iterationStart;
       getLog().error({ err, nodeId: node.id, iteration: i }, 'loop_node.iteration_failed');
