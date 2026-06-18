@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Docker image builds no longer spend 50+ minutes in `chown -R appuser:appuser /app`.** The
+  production stage now copies sources with `COPY --chown` and runs `bun install` as `appuser`,
+  eliminating the recursive-chown layer that rewrote (and duplicated, under overlay2) every file
+  in `/app` including `node_modules` — which also shrinks the image. The entrypoint's start-time
+  volume fix-up now chowns only files with wrong ownership instead of every inode under
+  `/.archon` and `/home/appuser`, so restarts on large volumes are fast (#1970).
 - **DAG nodes no longer silently complete when `idle_timeout` fires before any output is produced.**
   Previously, an idle timeout with zero output was incorrectly recorded as `completed`. Now it fails
   with a clear error: `"Node '<id>' timed out with no output … Consider increasing idle_timeout or
