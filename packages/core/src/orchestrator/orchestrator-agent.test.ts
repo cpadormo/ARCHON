@@ -82,12 +82,15 @@ mock.module('../db/codebases', () => ({
   createCodebase: mockCreateCodebase,
 }));
 
+const mockGetActiveSession = mock(() => Promise.resolve(null));
+const mockDeactivateSession = mock(() => Promise.resolve());
 const mockUpdateSession = mock(() => Promise.resolve());
 const mockTransitionSession = mock(() =>
   Promise.resolve({ id: 'session-1', assistant_session_id: null })
 );
 mock.module('../db/sessions', () => ({
-  getActiveSession: mock(() => Promise.resolve(null)),
+  getActiveSession: mockGetActiveSession,
+  deactivateSession: mockDeactivateSession,
   updateSession: mockUpdateSession,
   transitionSession: mockTransitionSession,
 }));
@@ -1350,16 +1353,18 @@ describe('workflow dispatch routing — interactive flag', () => {
     return makeConversation({ codebase_id: 'codebase-1' });
   }
 
-  function makeDispatchCodebase() {
+  function makeDispatchCodebase(overrides: Partial<Codebase> = {}) {
     return {
       id: 'codebase-1',
       name: 'test-repo',
       repository_url: null,
       default_cwd: '/repos/test-repo',
+      default_branch: null,
       ai_assistant_type: 'claude' as const,
       commands: {},
       created_at: new Date(),
       updated_at: new Date(),
+      ...overrides,
     };
   }
 
@@ -1391,7 +1396,9 @@ describe('workflow dispatch routing — interactive flag', () => {
 
   test('calls executeWorkflow (not dispatchBackground) for interactive workflow on web', async () => {
     mockGetOrCreateConversation.mockReturnValueOnce(Promise.resolve(makeDispatchConversation()));
-    mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeDispatchCodebase()));
+    mockGetCodebase.mockReturnValueOnce(
+      Promise.resolve(makeDispatchCodebase({ default_branch: 'develop' }))
+    );
     mockHandleCommand.mockReturnValueOnce(Promise.resolve(makeWorkflowResult(true)));
 
     const platform = makePlatform(); // getPlatformType returns 'web'
@@ -1403,8 +1410,12 @@ describe('workflow dispatch routing — interactive flag', () => {
     // as opts.parentConversationId so the approve/reject API handlers can
     // dispatch resume back through the orchestrator.
     const callArgs = mockExecuteWorkflow.mock.calls[0] as unknown[];
-    const opts = callArgs[callArgs.length - 1] as { parentConversationId?: string };
+    const opts = callArgs[callArgs.length - 1] as {
+      parentConversationId?: string;
+      baseBranch?: string;
+    };
     expect(opts.parentConversationId).toBe('conv-1');
+    expect(opts.baseBranch).toBe('develop');
   });
 
   test('foreground_resume_detected: passes parentConversationId to executeWorkflow when a resumable run exists', async () => {
@@ -1415,7 +1426,9 @@ describe('workflow dispatch routing — interactive flag', () => {
     // executeWorkflow via opts. parentConversationId still flows so the API
     // helpers keep dispatching resume on subsequent approvals.
     mockGetOrCreateConversation.mockReturnValueOnce(Promise.resolve(makeDispatchConversation()));
-    mockGetCodebase.mockReturnValueOnce(Promise.resolve(makeDispatchCodebase()));
+    mockGetCodebase.mockReturnValueOnce(
+      Promise.resolve(makeDispatchCodebase({ default_branch: 'develop' }))
+    );
     mockHandleCommand.mockReturnValueOnce(Promise.resolve(makeWorkflowResult(true)));
     mockFindResumableRunByParentConversation.mockReturnValueOnce(
       Promise.resolve({
@@ -1438,10 +1451,12 @@ describe('workflow dispatch routing — interactive flag', () => {
     // Resume payload lives on the opts bag (the trailing arg).
     const opts = callArgs[callArgs.length - 1] as {
       parentConversationId?: string;
+      baseBranch?: string;
       preCreatedRun?: { id: string };
       priorCompletedNodes?: Map<string, string>;
     };
     expect(opts.parentConversationId).toBe('conv-1');
+    expect(opts.baseBranch).toBe('develop');
     expect(opts.preCreatedRun?.id).toBe('resumable-run-1');
     expect(opts.priorCompletedNodes?.size).toBeGreaterThan(0);
   });
@@ -2618,9 +2633,13 @@ describe('handleMessage — /setproject dispatch', () => {
     mockListCodebases.mockReset();
     mockUpdateConversation.mockReset();
     mockParseCommand.mockReset();
+    mockGetActiveSession.mockReset();
+    mockDeactivateSession.mockReset();
 
     mockUpdateConversation.mockImplementation(() => Promise.resolve());
     mockListCodebases.mockImplementation(() => Promise.resolve([]));
+    mockGetActiveSession.mockImplementation(() => Promise.resolve(null));
+    mockDeactivateSession.mockImplementation(() => Promise.resolve());
     mockGetOrCreateConversation.mockImplementation(() =>
       Promise.resolve(makeConversation({ codebase_id: null }))
     );
@@ -2628,15 +2647,27 @@ describe('handleMessage — /setproject dispatch', () => {
 
   test('binds conversation to exact-match codebase', async () => {
     const cb = makeCodebase('my-app');
+    mockGetOrCreateConversation.mockImplementation(() =>
+      Promise.resolve(
+        makeConversation({
+          id: 'db-conv-1',
+          platform_conversation_id: 'conv-1',
+          codebase_id: null,
+          cwd: '/old/worktree',
+          isolation_env_id: 'env-old',
+        })
+      )
+    );
     mockListCodebases.mockImplementation(() => Promise.resolve([cb]));
     mockParseCommand.mockReturnValue({ command: 'setproject', args: ['my-app'] });
 
     const platform = makePlatform();
     await handleMessage(platform, 'conv-1', '/setproject my-app');
 
-    expect(mockUpdateConversation).toHaveBeenCalledWith('conv-1', {
+    expect(mockUpdateConversation).toHaveBeenCalledWith('db-conv-1', {
       codebase_id: 'id-my-app',
-      cwd: '/repos/my-app',
+      cwd: null,
+      isolation_env_id: null,
     });
     expect(platform.sendMessage).toHaveBeenCalledWith('conv-1', expect.stringContaining('my-app'));
   });
@@ -2651,7 +2682,8 @@ describe('handleMessage — /setproject dispatch', () => {
 
     expect(mockUpdateConversation).toHaveBeenCalledWith('conv-1', {
       codebase_id: 'id-My-App',
-      cwd: '/repos/My-App',
+      cwd: null,
+      isolation_env_id: null,
     });
   });
 
@@ -2665,7 +2697,8 @@ describe('handleMessage — /setproject dispatch', () => {
 
     expect(mockUpdateConversation).toHaveBeenCalledWith('conv-1', {
       codebase_id: 'id-my-website',
-      cwd: '/repos/my-website',
+      cwd: null,
+      isolation_env_id: null,
     });
   });
 
@@ -2679,8 +2712,23 @@ describe('handleMessage — /setproject dispatch', () => {
 
     expect(mockUpdateConversation).toHaveBeenCalledWith('conv-1', {
       codebase_id: 'id-archon-my-api',
-      cwd: '/repos/archon-my-api',
+      cwd: null,
+      isolation_env_id: null,
     });
+  });
+
+  test('deactivates active provider session when project changes', async () => {
+    const cb = makeCodebase('my-app');
+    mockListCodebases.mockImplementation(() => Promise.resolve([cb]));
+    mockParseCommand.mockReturnValue({ command: 'setproject', args: ['my-app'] });
+    mockGetActiveSession.mockImplementation(() =>
+      Promise.resolve({ id: 'session-123', conversation_id: 'conv-1', active: true })
+    );
+
+    const platform = makePlatform();
+    await handleMessage(platform, 'conv-1', '/setproject my-app');
+
+    expect(mockDeactivateSession).toHaveBeenCalledWith('session-123', 'project-changed');
   });
 
   test('returns not-found message listing available projects', async () => {
