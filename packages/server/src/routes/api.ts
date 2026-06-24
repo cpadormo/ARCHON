@@ -128,6 +128,8 @@ import {
   resetWorkflowNodeSessionsQuerySchema,
   resetWorkflowNodeSessionsResponseSchema,
   listArtifactsResponseSchema,
+  importN8nBodySchema,
+  importN8nResponseSchema,
 } from './schemas/workflow.schemas';
 import {
   conversationListResponseSchema,
@@ -276,6 +278,27 @@ const validateWorkflowRoute = createRoute({
     200: {
       content: { 'application/json': { schema: validateWorkflowResponseSchema } },
       description: 'Validation result',
+    },
+    400: jsonError('Bad request'),
+    500: jsonError('Server error'),
+  },
+});
+
+const importN8nRoute = createRoute({
+  method: 'post',
+  path: '/api/workflows/import/n8n',
+  tags: ['Workflows'],
+  summary: 'Convert an n8n workflow JSON export to Archon YAML',
+  request: {
+    body: {
+      content: { 'application/json': { schema: importN8nBodySchema } },
+      required: true,
+    },
+  },
+  responses: {
+    200: {
+      content: { 'application/json': { schema: importN8nResponseSchema } },
+      description: 'Conversion result — YAML string + warnings',
     },
     400: jsonError('Bad request'),
     500: jsonError('Server error'),
@@ -3491,6 +3514,33 @@ export function registerApiRoutes(
     }
   });
 
+  // POST /api/workflows/import/n8n - Convert n8n workflow JSON to Archon YAML
+  // Must be registered before GET /api/workflows/:name so the static path isn't treated as :name
+  registerOpenApiRoute(importN8nRoute, async c => {
+    const { convertN8nToArchon } = await import('@archon/workflows/n8n-converter');
+    const { n8nJson } = getValidatedBody(c, importN8nBodySchema);
+
+    let result: Awaited<ReturnType<typeof convertN8nToArchon>>;
+    try {
+      result = convertN8nToArchon(n8nJson);
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      getLog().error({ err }, 'api.n8n_convert_failed');
+      return apiError(c, 400, 'Failed to convert n8n workflow');
+    }
+
+    let yaml: string;
+    try {
+      yaml = Bun.YAML.stringify(JSON.parse(JSON.stringify(result.workflow)));
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      getLog().error({ err }, 'api.n8n_yaml_serialize_failed');
+      return apiError(c, 500, 'Failed to serialize converted workflow to YAML');
+    }
+
+    return c.json({ yaml, workflowName: result.workflow.name, warnings: result.warnings });
+  });
+
   // GET /api/workflows/:name - Fetch a single workflow definition
   registerOpenApiRoute(getWorkflowRoute, async c => {
     const name = c.req.param('name') ?? '';
@@ -4205,5 +4255,69 @@ export function registerApiRoutes(
     if (!BUNDLED_IS_BINARY) return c.json(noUpdate);
     const result = await checkForUpdate(appVersion);
     return c.json(result ?? noUpdate);
+  });
+
+  // POST /webhooks/workflow/:runId/:nodeId — external webhook trigger for webhook: DAG nodes.
+  // Not registered via registerOpenApiRoute: the body is arbitrary JSON from any external
+  // caller (Zapier, n8n, GitHub Actions) with no fixed schema — adding a Zod body schema
+  // would reject valid payloads. The /webhooks/* prefix puts it outside the /api/* auth gate.
+  app.post('/webhooks/workflow/:runId/:nodeId', async c => {
+    const runId = c.req.param('runId') ?? '';
+    const nodeId = c.req.param('nodeId') ?? '';
+    try {
+      const run = await workflowDb.getWorkflowRun(runId);
+      if (!run) {
+        return c.json({ error: 'Workflow run not found' }, 404);
+      }
+      if (run.status !== 'paused') {
+        return c.json(
+          { error: `Cannot trigger webhook on workflow in '${run.status}' status` },
+          409
+        );
+      }
+      const approval = run.metadata.approval as
+        | { nodeId?: string; type?: string; timeout?: number }
+        | undefined;
+      if (!approval?.nodeId || approval.nodeId !== nodeId) {
+        return c.json({ error: 'Run is not waiting for a webhook on this node' }, 400);
+      }
+      if (approval.type !== 'webhook') {
+        return c.json({ error: 'Run is paused for a different gate type (not webhook)' }, 400);
+      }
+
+      // Parse caller payload — accept any JSON object; raw text if non-JSON
+      let payload: unknown = null;
+      try {
+        payload = await c.req.json();
+      } catch {
+        payload = await c.req.text();
+      }
+      const outputStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
+
+      // Write node_completed so the executor skips the node on resume
+      await workflowEventDb.createWorkflowEvent({
+        workflow_run_id: runId,
+        event_type: 'node_completed',
+        step_name: nodeId,
+        data: { node_output: outputStr, trigger_source: 'webhook' },
+      });
+      await workflowEventDb.createWorkflowEvent({
+        workflow_run_id: runId,
+        event_type: 'webhook_triggered',
+        step_name: nodeId,
+        data: { payload },
+      });
+
+      // Mark run as failed so the CLI resume / auto-resume can re-execute it
+      await workflowDb.updateWorkflowRun(runId, { status: 'failed' });
+
+      const autoResumed = await tryAutoResumeAfterGate(run, 'approve', await resolveWebUserId(c));
+
+      getLog().info({ runId, nodeId }, 'webhook.trigger_received');
+      return c.json({ received: true, autoResumed });
+    } catch (error) {
+      getLog().error({ err: error, runId, nodeId }, 'webhook.trigger_failed');
+      return c.json({ error: 'Internal server error' }, 500);
+    }
   });
 }
